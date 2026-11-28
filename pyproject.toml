@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mydepthai"
-version = "0.1.2"
+version = "0.1.3"
 description = "Scripts for depthai and cv2 cameras"
 authors = [{name = "porteratzo", email = "44075849+porteratzo@users.noreply.github.com"}]
 license = "MIT"
