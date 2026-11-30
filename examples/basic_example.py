@@ -4,7 +4,11 @@ from time import sleep
 from typing import List, Literal
 
 import cv2
-from porter_bench import CountDownClock, TimedCounter
+
+try:
+    from porter_bench import CountDownClock, TimedCounter
+except ImportError:  # optional dependency, see the "examples" extra in pyproject.toml
+    sys.exit('This example needs porter-bench: pip install "mydepthai[examples]"')
 
 from mydepthai.depthai_controllers.basic_dai_camera import BasicDAICamera
 

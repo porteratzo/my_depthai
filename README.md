@@ -426,8 +426,13 @@ curl -X POST -H "X-Broker-Token: $CAMERA_BROKER_TOKEN" http://127.0.0.1:5002/api
 opencv-python     # Computer vision operations
 depthai          # DepthAI/OAK SDK (core dependency)
 numpy            # Numerical computing
-porter-bench[csv] # Benchmarking utilities
 redis            # Redis Streams client
+```
+
+### Optional Dependencies
+
+```
+porter-bench     # pip install "mydepthai[examples]": only for examples/basic_example.py (Python <3.13)
 ```
 
 ### Development Dependencies
