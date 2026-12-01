@@ -134,6 +134,12 @@ m.out_queues["x"].send(f)
 res["has_full"] = m.has_data("x")
 res["got_type"] = type(m.get_data("x", timeout=0.5)).__name__
 res["drained"] = m.get_data("x", timeout=0) is None
+for v in (1, 2, 3):
+    g = dai.ImgFrame()
+    g.setCvFrame(np.full((2, 2, 3), v, np.uint8), dai.ImgFrame.Type.BGR888p)
+    m.out_queues["x"].send(g)
+res["newest_of_three"] = int(m.get_data("x", timeout=0.5).getCvFrame()[0, 0, 0])
+res["empty_after_newest"] = m.get_data("x", timeout=0) is None
 print(json.dumps(res))
 """)
     assert out == {
@@ -144,6 +150,8 @@ print(json.dumps(res))
         "has_full": True,
         "got_type": "ImgFrame",
         "drained": True,
+        "newest_of_three": 3,
+        "empty_after_newest": True,
     }
 
 
@@ -168,7 +176,16 @@ print(json.dumps(res))
     assert out["mean"] == 7.0
     assert out["meta"]["frame_width"] == 8
     assert out["meta"]["frame_height"] == 6
-    assert set(out["meta"]) == {"lens_position", "exposure_time_us", "iso", "frame_width", "frame_height"}
+    assert set(out["meta"]) == {
+        "lens_position",
+        "exposure_time_us",
+        "iso",
+        "frame_width",
+        "frame_height",
+        "capture_timestamp",
+    }
+    # A host-made ImgFrame is stamped at creation, so its capture time is a real, recent one.
+    assert out["meta_types"]["capture_timestamp"] == "str"
     assert out["meta_types"]["exposure_time_us"] == "float"
     assert out["meta_types"]["lens_position"] == "int"
     assert out["meta_types"]["iso"] == "int"

@@ -402,6 +402,61 @@ class TestRunLoop:
         fake_client.xadd.assert_called_once()
         message = fake_client.xadd.call_args[0][1]
         assert message["is_fallback"] == b"1"
+        assert "capture_timestamp" not in message  # a placeholder has no capture time
+
+    def test_publishes_the_device_capture_timestamp(
+        self, make_broker: Any, fake_client: _FakeRedisClient, sample_frame: np.ndarray
+    ) -> None:
+        """Juegos F4: consumers need the capture time, not just the publish time."""
+        broker = make_broker(fps=1000)
+        cam_mgr = MagicMock()
+        cam_mgr.config = {"cam1": {"camera_type": "color", "outputs": ["preview"]}}
+        ts = "2026-12-01T10:00:00.123000+00:00"
+
+        def _get_frame(*_a: Any, **_k: Any) -> tuple:
+            broker.running = False
+            return (sample_frame, {"capture_timestamp": ts})
+
+        cam_mgr.get_frame_with_metadata.side_effect = _get_frame
+        broker.camera_manager = cam_mgr
+
+        broker.run()
+
+        message = fake_client.xadd.call_args[0][1]
+        assert message["capture_timestamp"] == ts.encode()
+
+    def test_ticks_are_paced_start_to_start(
+        self,
+        broker_mod: Any,
+        make_broker: Any,
+        sample_frame: np.ndarray,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Juegos F2: work inside a tick must not stretch the period (the old timer restarted
+        after the work, so the real rate fell below --fps)."""
+        broker = make_broker(fps=10)  # 100 ms interval
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(broker_mod.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(broker_mod.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+        cam_mgr = MagicMock()
+        cam_mgr.config = {"cam1": {"camera_type": "color", "outputs": ["preview"]}}
+        tick_starts: list = []
+
+        def _get_frame(*_a: Any, **_k: Any) -> tuple:
+            tick_starts.append(clock["t"])
+            clock["t"] += 0.06  # 60 ms of work per tick
+            if len(tick_starts) == 4:
+                broker.running = False
+            return (sample_frame, {})
+
+        cam_mgr.get_frame_with_metadata.side_effect = _get_frame
+        broker.camera_manager = cam_mgr
+        broker.publish_frame = MagicMock(return_value=True)
+
+        broker.run()
+
+        gaps = [round(b - a, 3) for a, b in zip(tick_starts, tick_starts[1:])]
+        assert gaps == [0.1, 0.1, 0.1]  # was 0.16 (interval + work) before the fix
 
     def test_still_outputs_are_not_polled_or_published_as_fallback(
         self, make_broker: Any, fake_client: _FakeRedisClient, sample_frame: np.ndarray

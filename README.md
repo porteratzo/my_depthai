@@ -102,6 +102,21 @@ mydepthai-broker \
   --max-stream-length 100
 ```
 
+**Low-latency profile (30 fps live video, e.g. the Juegos AR game):**
+
+```bash
+mydepthai-broker \
+  --config-path mydepthai/configs/defaults/game_720p30_config.json \
+  --fps 30 \
+  --maxlen 10
+```
+
+`game_720p30_config.json` uses the `preview` output at 1280x720, 30 fps: NV12 over the link is
+~330 Mbit/s, safe on gigabit PoE (`video` at 720p30 is BGR, ~660 Mbit/s). `--maxlen 10` keeps the
+stream short, since a live consumer only ever wants the newest frame. Each published frame carries the
+device `capture_timestamp`, and reads always take the newest queued frame, so a slow tick never
+leaves stale frames behind. Change `id` to your camera's IP.
+
 **Command-Line Options:**
 - `--config-path`: Path to camera manager JSON config (required)
 - `--redis-host`: Redis server host (default: localhost)
