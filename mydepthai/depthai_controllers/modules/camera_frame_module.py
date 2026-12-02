@@ -6,6 +6,7 @@ This module extends BaseModule to provide functionality for retrieving
 image frames from the camera.
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple, cast
 
 import depthai as dai
@@ -57,7 +58,9 @@ class CameraFrameModule(BaseModule):
         Returns:
             A ``(frame, metadata)`` tuple, or ``None`` if no frame is available.
             ``metadata`` keys: ``lens_position`` (int), ``exposure_time_us``
-            (float), ``iso`` (int), ``frame_width`` (int), ``frame_height`` (int).
+            (float), ``iso`` (int), ``frame_width`` (int), ``frame_height`` (int),
+            ``capture_timestamp`` (UTC ISO-8601 str of when the device captured the frame,
+            or ``None`` if it can't be determined).
         """
         frame: dai.ImgFrame = self.get_data(out_type, timeout=timeout)
         if frame is None:
@@ -69,5 +72,28 @@ class CameraFrameModule(BaseModule):
             "iso": frame.getSensitivity(),
             "frame_width": int(cv_frame.shape[1]),
             "frame_height": int(cv_frame.shape[0]),
+            "capture_timestamp": capture_wall_time(frame),
         }
         return cv_frame, metadata
+
+
+# A capture time further in the past than this is treated as unknown (clock not synced yet).
+_MAX_CAPTURE_AGE = timedelta(seconds=10)
+
+
+def capture_wall_time(frame: Any) -> Optional[str]:
+    """UTC ISO-8601 wall-clock time at which the device captured ``frame``, or ``None``.
+
+    ``ImgFrame.getTimestamp()`` is the capture time already synced to the host's monotonic clock
+    (the one ``dai.Clock.now()`` reads), so its age is ``Clock.now() - getTimestamp()``; subtracting
+    that age from the current UTC time gives the capture time on the wall clock without mixing
+    clocks. Returns ``None`` for anything that does not look like a sane, recent timestamp.
+    """
+    try:
+        # Clock.now() is static at runtime; the type stub declares it as a method.
+        age = dai.Clock.now() - frame.getTimestamp()  # type: ignore[call-arg]
+        if not isinstance(age, timedelta) or age < timedelta(0) or age > _MAX_CAPTURE_AGE:
+            return None
+        return (datetime.now(timezone.utc) - age).isoformat()
+    except Exception:  # noqa: BLE001 - a missing/odd timestamp must never cost us the frame
+        return None

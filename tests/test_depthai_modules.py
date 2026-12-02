@@ -11,7 +11,7 @@ mock accepts any argument, real-SDK behavior (type rejection, queue semantics) i
 separately in test_depthai_real_host.py.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -60,6 +60,7 @@ class TestBaseModule:
         obj = self._make_base()
         mock_queue = MagicMock()
         mock_queue.get.return_value = b"frame"
+        mock_queue.tryGet.return_value = None  # nothing else queued
         obj.out_queues["preview"] = mock_queue
         result = obj.get_data("preview", timeout=None)
         assert result == b"frame"
@@ -70,6 +71,7 @@ class TestBaseModule:
         obj = self._make_base()
         mock_queue = MagicMock()
         mock_queue.get.return_value = b"frame"
+        mock_queue.tryGet.return_value = None  # nothing else queued
         obj.out_queues["preview"] = mock_queue
         result = obj.get_data("preview", timeout=0.1)
         assert result == b"frame"
@@ -85,6 +87,39 @@ class TestBaseModule:
         assert obj.get_data("preview", timeout=timeout) is None
         mock_queue.tryGet.assert_called_once_with()
         mock_queue.get.assert_not_called()
+
+    def test_get_data_skips_older_queued_frames(self):
+        """A consumer that fell behind gets the NEWEST queued frame, not the oldest (Juegos F2)."""
+        obj = self._make_base()
+        mock_queue = MagicMock()
+        mock_queue.get.return_value = "f1"
+        mock_queue.tryGet.side_effect = ["f2", "f3", None]
+        obj.out_queues["preview"] = mock_queue
+        assert obj.get_data("preview", timeout=0.1) == "f3"
+
+    def test_get_data_poll_also_returns_newest(self):
+        obj = self._make_base()
+        mock_queue = MagicMock()
+        mock_queue.tryGet.side_effect = ["f1", "f2", None]
+        obj.out_queues["preview"] = mock_queue
+        assert obj.get_data("preview", timeout=0) == "f2"
+
+    def test_get_data_newest_false_reads_in_order(self):
+        obj = self._make_base()
+        mock_queue = MagicMock()
+        mock_queue.get.return_value = "f1"
+        obj.out_queues["preview"] = mock_queue
+        assert obj.get_data("preview", timeout=0.1, newest=False) == "f1"
+        mock_queue.tryGet.assert_not_called()
+
+    def test_get_data_drain_is_bounded(self):
+        obj = self._make_base()
+        mock_queue = MagicMock()  # tryGet() never returns None: must still terminate
+        obj.out_queues["preview"] = mock_queue
+        obj.get_data("preview", timeout=0.1)
+        from mydepthai.depthai_controllers.modules.base_module import _MAX_DRAIN
+
+        assert mock_queue.tryGet.call_count == _MAX_DRAIN
 
     def test_has_data_delegates_to_out_queue(self):
         obj = self._make_base()
@@ -136,6 +171,7 @@ class TestCameraFrameModule:
         mock_img_frame = MagicMock()
         mock_img_frame.getCvFrame.return_value = b"np_array_placeholder"
         mock_queue.get.return_value = mock_img_frame
+        mock_queue.tryGet.return_value = None
         obj.out_queues["preview"] = mock_queue
         result = obj.get_frame("preview")
         assert result == b"np_array_placeholder"
@@ -162,6 +198,7 @@ class TestCameraFrameModule:
         mock_img_frame.getExposureTime.return_value = timedelta(microseconds=8000)
         mock_img_frame.getSensitivity.return_value = 400
         mock_queue.get.return_value = mock_img_frame
+        mock_queue.tryGet.return_value = None
         obj.out_queues["preview"] = mock_queue
 
         result = obj.get_frame_with_metadata("preview")
@@ -175,6 +212,7 @@ class TestCameraFrameModule:
             "iso": 400,
             "frame_width": 640,
             "frame_height": 480,
+            "capture_timestamp": None,  # a MagicMock timestamp is not a real one
         }
 
     def test_get_frame_with_metadata_reads_queue_exactly_once(self):
@@ -893,7 +931,8 @@ class TestGetDataTimeoutArguments:
         mod = self._module_with_queue()
         mod.get_data("q", timeout=0.25)
         mod.out_queues["q"].get.assert_called_once_with(timeout=timedelta(seconds=0.25))
-        mod.out_queues["q"].tryGet.assert_not_called()
+        # tryGet() only drains what is already queued after the blocking get (newest-frame read).
+        assert mod.out_queues["q"].tryGet.call_count >= 1
 
     def test_none_timeout_uses_default_timedelta(self):
         from mydepthai.depthai_controllers.modules.base_module import DEFAULT_TIMEOUT
@@ -902,3 +941,40 @@ class TestGetDataTimeoutArguments:
         mod.get_data("q")
         mod.out_queues["q"].get.assert_called_once_with(timeout=DEFAULT_TIMEOUT)
         assert DEFAULT_TIMEOUT.total_seconds() > 0
+
+
+class TestCaptureWallTime:
+    """Device capture time -> UTC wall clock (Juegos F4). The SDK clock is stubbed here; the
+    real one is exercised in test_depthai_real_host.py."""
+
+    @staticmethod
+    def _call(age):
+        from datetime import timedelta
+
+        from mydepthai.depthai_controllers.modules import camera_frame_module as cfm
+
+        now = timedelta(seconds=100)
+        frame = MagicMock()
+        frame.getTimestamp.return_value = now - age
+        with patch.object(cfm.dai.Clock, "now", return_value=now):
+            return cfm.capture_wall_time(frame)
+
+    def test_recent_capture_maps_to_wall_clock(self):
+        from datetime import datetime, timedelta, timezone
+
+        ts = datetime.fromisoformat(self._call(timedelta(milliseconds=40)))
+        age_ms = (datetime.now(timezone.utc) - ts).total_seconds() * 1000
+        assert 35 <= age_ms < 1000
+
+    @pytest.mark.parametrize("age_s", [-5, 60])
+    def test_future_or_stale_timestamp_is_unknown(self, age_s):
+        from datetime import timedelta
+
+        assert self._call(timedelta(seconds=age_s)) is None
+
+    def test_missing_timestamp_is_unknown(self):
+        from mydepthai.depthai_controllers.modules.camera_frame_module import capture_wall_time
+
+        frame = MagicMock()
+        frame.getTimestamp.side_effect = RuntimeError("no timestamp")
+        assert capture_wall_time(frame) is None

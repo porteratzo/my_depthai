@@ -474,6 +474,7 @@ class CameraBroker:
         output_type: str,
         frame: np.ndarray,
         is_fallback: bool = False,
+        capture_timestamp: Optional[str] = None,
     ) -> bool:
         """
         Publish a single frame to Redis.
@@ -487,6 +488,8 @@ class CameraBroker:
                 :func:`mydepthai.fallback_frames.create_camera_error_frame`
                 rather than captured from a real camera.  Consumers such as
                 the model-detector must skip fallback frames.
+            capture_timestamp: Device capture time (UTC ISO-8601) from the frame metadata,
+                published as the optional ``capture_timestamp`` field; ``None`` omits it.
 
         Returns:
             True if published successfully.
@@ -516,6 +519,7 @@ class CameraBroker:
                     # (which the outer except would turn into a silently dropped frame).
                     shape=(frame.shape[0], frame.shape[1], frame.shape[2] if frame.ndim == 3 else 1),
                     is_fallback=is_fallback,
+                    capture_timestamp=capture_timestamp,
                 )
             )
 
@@ -611,6 +615,9 @@ class CameraBroker:
                 if elapsed < self.frame_interval:
                     time.sleep(self.frame_interval - elapsed)
                     continue
+                # Start-to-start pacing: the next tick is due one interval after this one *started*,
+                # so the work below doesn't stretch the period and drop the rate below --fps.
+                last_frame_time = current_time
 
                 # Iterate all configured camera outputs so the operator always
                 # receives a frame — real or a clearly-marked fallback.
@@ -633,6 +640,7 @@ class CameraBroker:
                             cam_id, cam_type, output_type, update_health=True, timeout=0
                         )
                         frame = result[0] if result is not None else None
+                        capture_ts = result[1].get("capture_timestamp") if result is not None else None
 
                         now = time.monotonic()
                         if frame is not None:
@@ -653,14 +661,17 @@ class CameraBroker:
                             logger.debug("Publishing fallback frame for camera '%s' %s", cam_id, output_type)
 
                         if frame is not None and self.publish_frame(
-                            cam_id, cam_type, output_type, frame, is_fallback=is_fallback
+                            cam_id,
+                            cam_type,
+                            output_type,
+                            frame,
+                            is_fallback=is_fallback,
+                            capture_timestamp=None if is_fallback else capture_ts,
                         ):
                             count = frame_counts.get(cam_id, 0) + 1
                             frame_counts[cam_id] = count
                             if count % 100 == 0:
                                 logger.info("Published %d frames from camera '%s'", count, cam_id)
-
-                last_frame_time = time.time()
 
         except KeyboardInterrupt:
             logger.info("Interrupted by user")

@@ -13,6 +13,8 @@ from typing import Any, Dict, Optional
 import depthai as dai
 
 DEFAULT_TIMEOUT = timedelta(seconds=1 / 20)  # 20 fps
+# Upper bound on messages skipped per read; output queues are much smaller (see camera_module).
+_MAX_DRAIN = 64
 
 
 class BaseModule(ABC):  # noqa: B024
@@ -64,7 +66,7 @@ class BaseModule(ABC):  # noqa: B024
         """
         return self.in_queues[output_type].send(data)
 
-    def get_data(self, output_type: str, timeout: Optional[float] = None) -> Any:
+    def get_data(self, output_type: str, timeout: Optional[float] = None, newest: bool = True) -> Any:
         """
         Retrieve data from an output queue.
 
@@ -72,18 +74,33 @@ class BaseModule(ABC):  # noqa: B024
             output_type: Name of the output stream to read from.
             timeout: Optional float for blocking time; if None, defaults to DEFAULT_TIMEOUT.
                 ``0`` (or less) polls without blocking and returns ``None`` if nothing is queued.
+            newest: If True (default), skip any older messages still queued and return the newest.
+                Pass False to read strictly in order (e.g. one message per trigger).
 
         Returns:
             A DepthAI message read from the output queue.
         """
+        queue = self.out_queues[output_type]
         if timeout is not None and timeout <= 0:
             # Non-blocking poll: returns None immediately when nothing is queued.
-            return self.out_queues[output_type].tryGet()
-        if timeout is not None:
+            msg = queue.tryGet()
+        elif timeout is not None:
             # convert float to datetime.timedelta
-            timeout_delta = timedelta(seconds=timeout)
-            return self.out_queues[output_type].get(timeout=timeout_delta)
-        return self.out_queues[output_type].get(timeout=DEFAULT_TIMEOUT)
+            msg = queue.get(timeout=timedelta(seconds=timeout))
+        else:
+            msg = queue.get(timeout=DEFAULT_TIMEOUT)
+        if msg is None or not newest:
+            return msg
+        # Queues hand out the OLDEST message. If the consumer fell behind, frames are waiting
+        # behind this one and returning it would add up to a queue's worth of latency
+        # (4 frames, ~130 ms at 30 fps). Drain what is already queued and keep the newest.
+        # Bounded so a misbehaving queue can never spin forever.
+        for _ in range(_MAX_DRAIN):
+            nxt = queue.tryGet()
+            if nxt is None:
+                break
+            msg = nxt
+        return msg
 
     def has_data(self, output_type: str) -> bool:
         """
