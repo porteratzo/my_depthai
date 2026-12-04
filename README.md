@@ -40,11 +40,11 @@ my_depthai/
 ├── examples/                     # Usage examples
 │   ├── basic_example.py
 │   ├── camera_manager_example.py
-│   ├── multiple_cameras.py
-│   └── exitstack_example.py
+│   ├── exitstack_example.py
+│   ├── still_capture_example.py
+│   └── super_basic.py
 ├── tests/                        # Test suite
-├── setup.py                      # Package setup
-├── requirements.txt              # Runtime dependencies
+├── pyproject.toml                # Package metadata, dependencies, tool config
 └── Makefile                      # Development automation
 ```
 
@@ -79,7 +79,6 @@ dependency is pinned to a release tag of that repository, so `pip` fetches it fr
 
 ```bash
 pip install -e ".[dev]"
-make setup-precommit    # Optional: setup pre-commit hooks
 ```
 
 ## Quick Start
@@ -319,92 +318,33 @@ The `examples/` directory contains usage examples:
 |---------|-------------|
 | `basic_example.py` | Basic camera capture and display |
 | `camera_manager_example.py` | Multi-camera management demo |
-| `multiple_cameras.py` | Working with multiple cameras |
 | `exitstack_example.py` | Context manager usage |
+| `still_capture_example.py` | High-resolution still capture |
+| `super_basic.py` | Minimal capture loop |
 
 Run any example:
 ```bash
 python examples/basic_example.py
 ```
 
-## Testing
+## Testing and linting
 
-### Run Tests
-
-```bash
-# Via pytest
-pytest tests/
-
-# Via make
-make test
-
-# With coverage
-pytest tests/ --cov=mydepthai --cov-report=html
-
-# Via shell script
-bash run_tests.sh
-```
-
-### Test Files
-
-- `test_camera_manager.py`: CameraManager initialization, configuration, error handling
-
-**Note:** Tests use mock configurations and do not require actual hardware.
-
-## Development
-
-### Code Formatting
+CI (`.github/workflows/ci.yml`) runs, on Python 3.12:
 
 ```bash
-make format
-# Runs: black + isort with line length 100
+pip install -e ".[dev]" flake8-pyproject
+black --check . && isort --check-only .
+flake8 mydepthai examples tests camera_broker.py
+mypy mydepthai
+pytest tests -m "not hardware and not manual" --cov=mydepthai --cov-fail-under=90
 ```
 
-### Linting
-
-```bash
-make lint
-# Runs: flake8 with custom config
-```
-
-### Type Checking
-
-```bash
-make type-check
-# Runs: mypy
-```
-
-### All Checks
-
-```bash
-make check
-# Runs: format check + lint
-```
-
-### Available Make Commands
-
-```bash
-make help            # Show all commands
-make install         # Install package dependencies
-make install-dev     # Install package + dev dependencies
-make format          # Format code with black and isort
-make lint            # Run flake8 linting
-make check           # Run all checks (format + lint)
-make type-check      # Run mypy type checking
-make test            # Run pytest
-make setup-precommit # Install pre-commit hooks
-make clean           # Remove build artifacts
-```
+`make format`, `make check` (black/isort/flake8 without writing) and `make type-check` wrap the same tools; `make help`
+lists them. Tool settings live in `pyproject.toml`: black, isort and flake8 (via `flake8-pyproject`) at line length
+110, mypy. Tests that need a camera are marked `hardware` (or `manual` when they need a person at the machine); see
+[tests/README.md](tests/README.md).
 
 ## Configuration
-
-**pyproject.toml** - Tool configurations:
-- **Black**: Line length 100, Python 3.7+
-- **isort**: Black-compatible profile
-- **Pylint**: Disabled rules for code style flexibility (C0103, C0114-C0116, R0902/R0913/R0914, W0212)
-- **mypy**: Basic type checking without strict enforcement
-
-**.config/flake8** - Linting rules
 
 ### Web UI nav links
 

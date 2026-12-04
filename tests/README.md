@@ -16,11 +16,6 @@ Run with coverage:
 pytest tests/ --cov=mydepthai --cov-report=html
 ```
 
-Or use the test runner script:
-```bash
-bash run_tests.sh
-```
-
 ### Running Specific Tests
 
 Run tests for a specific module:
@@ -66,25 +61,13 @@ pytest -m "not hardware"
 
 ## Test Structure
 
-```
-tests/
-├── conftest.py                  # import-time depthai stub; sample_frame / sample_disparity
-├── test_basic_dai_camera.py     # BasicDAICamera
-├── test_broker_maxlen.py        # stream maxlen (0 = unlimited)
-├── test_broker_reload_rollback.py # reload_cameras rolls back on failure
-├── test_broker_settings.py      # BrokerSettings
-├── test_camera_broker_main.py   # camera_broker.main() CLI/config wiring
-├── test_camera_broker_publish.py# CameraBroker publish/reconnect/reload (incl. settings-only)
-├── test_camera_health.py        # classify_health
-├── test_camera_lifecycle.py     # no leaked handles across reconnects
-├── test_camera_manager.py       # CameraManager + shipped config validation
-├── test_config_utils.py         # config validation / write_config
-├── test_depthai_modules.py      # camera/config modules (mock SDK)
-├── test_depthai_real_host.py    # same modules vs. the real SDK (subprocess)
-├── test_depthai_sdk_surface.py  # SDK names/methods exist in the installed wheel
-├── test_fallback_frames.py      # "CAMERA OFFLINE" frame
-├── test_web_auth.py             # X-Broker-Token, Host/Origin guards, revive route
-└── test_web_server.py           # FastAPI UI on :5002
+Every test file is `tests/test_*.py`; `conftest.py` installs an import-time `depthai` stub and provides the
+`sample_frame` / `sample_disparity` fixtures. There is deliberately no hand-kept list of files (it went stale);
+ask pytest instead:
+
+```bash
+pytest --collect-only -q tests/           # every test, one per line
+grep -l "pytest.mark.hardware" tests/*.py  # what needs a camera
 ```
 
 ## Writing Tests
