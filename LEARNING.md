@@ -38,7 +38,7 @@ my_depthai/
 
 ## File-by-file walkthrough
 
-### [`camera_broker.py`](mydepthai/broker/camera_broker.py#L41) — `CameraBroker`
+### [`camera_broker.py`](mydepthai/broker/camera_broker.py) — `CameraBroker`
 
 The entry point for production use. It wraps `CameraManager` (multi-camera lifecycle) and adds the Redis publishing layer.
 
@@ -56,9 +56,9 @@ broker.start_cameras()
 broker.run()
 ```
 
-[`start_cameras()`](mydepthai/broker/camera_broker.py#L304) calls [`CameraManager.initialize_cameras()`](mydepthai/camera_manager/camera_manager.py#L198) and then [`start_monitoring()`](mydepthai/camera_manager/camera_manager.py#L264) (a health-check background thread). [`run()`](mydepthai/broker/camera_broker.py#L443) is the main loop.
+[`start_cameras()`](mydepthai/broker/camera_broker.py#L391) calls [`CameraManager.initialize_cameras()`](mydepthai/camera_manager/camera_manager.py#L236) and then [`start_monitoring()`](mydepthai/camera_manager/camera_manager.py#L672) (a health-check background thread). [`run()`](mydepthai/broker/camera_broker.py#L585) is the main loop.
 
-#### Main loop ([`run`](mydepthai/broker/camera_broker.py#L443))
+#### Main loop ([`run`](mydepthai/broker/camera_broker.py#L585))
 
 ```python
 while self.running:
@@ -75,7 +75,7 @@ while self.running:
 
 Key design decision: **even when a camera is offline, a frame is published**. The `is_fallback=True` field in the Redis message tells consumers to skip it for AI processing while still allowing operators to see which cameras are down in a monitoring dashboard.
 
-#### [`publish_frame`](mydepthai/broker/camera_broker.py#L370)
+#### [`publish_frame`](mydepthai/broker/camera_broker.py#L470)
 
 Encodes the numpy frame as JPEG, then writes to Redis:
 
@@ -121,12 +121,12 @@ The delay is capped at `2 ** (redis_max_retries - 1)` seconds (16 s by default) 
 
 ---
 
-### [`mydepthai/camera_manager/camera_manager.py`](mydepthai/camera_manager/camera_manager.py#L30) — `CameraManager`
+### [`mydepthai/camera_manager/camera_manager.py`](mydepthai/camera_manager/camera_manager.py) — `CameraManager`
 
 Manages one or more OAK cameras simultaneously. Key responsibilities:
 - Load camera config from JSON
 - Initialise each camera (optionally in parallel threads with `threaded_init=True`)
-- Expose [`get_frame(cam_id, cam_type, output_type)`](mydepthai/camera_manager/camera_manager.py#L441) — returns the latest numpy frame or `None`
+- Expose [`get_frame(cam_id, cam_type, output_type)`](mydepthai/camera_manager/camera_manager.py#L895) — returns the latest numpy frame or `None`
 - Run a health-check thread that monitors frame freshness and attempts reconnection
 
 The `CameraManager` is the bridge between the DepthAI SDK (camera-specific) and the rest of the system (camera-agnostic numpy arrays). Once frames are numpy arrays, the rest of the pipeline doesn't care that they came from an OAK camera specifically.
@@ -147,7 +147,7 @@ Generates a visually distinct placeholder frame when a camera is offline:
 └────────────────────────────────┘
 ```
 
-The interesting engineering here is the **[template cache](mydepthai/fallback_frames.py#L34)**. The static parts (border, title, camera ID, reason text) are [rendered once](mydepthai/fallback_frames.py#L37) and cached by `(cam_id, reason, width, height)`. Only the timestamp is re-drawn per call. At 10 FPS with 4 cameras, this saves ~40 full renders per second when all cameras are offline.
+The interesting engineering here is the **[template cache](mydepthai/fallback_frames.py)**. The static parts (border, title, camera ID, reason text) are [rendered once](mydepthai/fallback_frames.py#L37) and cached by `(cam_id, reason, width, height)`. Only the timestamp is re-drawn per call. At 10 FPS with 4 cameras, this saves ~40 full renders per second when all cameras are offline.
 
 ```python
 if cache_key not in _template_cache:
@@ -234,7 +234,7 @@ You build the pipeline in Python, push it to the device, and then read output qu
 
 If both the camera broker and the detector ran in the same Python process, you'd use `queue.Queue`. Because they're separate processes (and could be on separate machines), you use Redis Streams instead:
 
-- **Publisher** ([`camera_broker.py`](mydepthai/broker/camera_broker.py#L370)): `redis.xadd(stream, message)`
+- **Publisher** ([`camera_broker.py`](mydepthai/broker/camera_broker.py)): `redis.xadd(stream, message)`
 - **Consumer** (`shared.camera_service` in `tep-shared`): `redis.xrevrange(stream, count=20)` — newest frames first, no consumer group (a consumer that needs to scale out can use a real consumer group instead)
 
 The stream is durable — messages persist until trimmed by `maxlen`. Multiple consumers can read the same stream independently (unlike a queue where each message is consumed once). A consumer that only wants the latest frame takes the newest matching one, so it never works through a backlog.
