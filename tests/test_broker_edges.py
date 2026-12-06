@@ -16,6 +16,29 @@ import pytest
 
 _HERE = Path(__file__).resolve().parent
 _SERVER_PATH = _HERE.parent / "mydepthai" / "web" / "server.py"
+
+
+def _forward_pipeline(client: Any) -> Any:
+    """Make ``client.pipeline()`` replay its queued commands on ``client`` itself.
+
+    The broker writes each frame with one pipeline (new per-camera stream, registry, heartbeat,
+    legacy stream); replaying keeps asserts on ``client.xadd`` meaningful.
+    """
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def __getattr__(self, name: str) -> Any:
+            return lambda *a, **k: self.calls.append((name, a, k))
+
+        def execute(self) -> list:
+            return [getattr(client, n)(*a, **k) for n, a, k in self.calls]
+
+    client.pipeline = lambda transaction=True: _Pipe()
+    return client
+
+
 _BROKER_PATH = _HERE.parent / "mydepthai" / "broker" / "camera_broker.py"
 
 
@@ -118,7 +141,7 @@ def broker_mod() -> Any:
 
 @pytest.fixture()
 def broker(broker_mod: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    client = MagicMock()
+    client = _forward_pipeline(MagicMock())
     monkeypatch.setattr(broker_mod.CameraBroker, "_create_redis_client", lambda self: client)
     b = broker_mod.CameraBroker(fps=1000, jpeg_quality=85)
     b._fake_client = client

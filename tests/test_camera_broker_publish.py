@@ -37,13 +37,44 @@ def broker_mod() -> Any:
     return mod
 
 
+def _forward_pipeline(client: Any) -> Any:
+    """Make ``client.pipeline()`` replay its queued commands on ``client`` itself.
+
+    The broker writes each frame with one pipeline (new per-camera stream, registry, heartbeat,
+    legacy stream); replaying keeps asserts on ``client.xadd`` meaningful.
+    """
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def __getattr__(self, name: str) -> Any:
+            return lambda *a, **k: self.calls.append((name, a, k))
+
+        def execute(self) -> list:
+            return [getattr(client, n)(*a, **k) for n, a, k in self.calls]
+
+    client.pipeline = lambda transaction=True: _Pipe()
+    return client
+
+
+def _legacy(client: Any, stream: str = "camera_frames") -> list:
+    """The ``xadd`` calls that went to the old shared stream."""
+    return [c for c in client.xadd.call_args_list if c.args[0] == stream]
+
+
 class _FakeRedisClient:
     """Stand-in for redis.Redis — never touches a real Redis server."""
 
     def __init__(self) -> None:
         self.ping = MagicMock(return_value=True)
         self.xadd = MagicMock(return_value=b"1-0")
+        self.hset = MagicMock(return_value=1)
+        self.set = MagicMock(return_value=True)
+        self.hdel = MagicMock(return_value=1)
+        self.delete = MagicMock(return_value=1)
         self.close = MagicMock()
+        _forward_pipeline(self)
 
 
 @pytest.fixture()
@@ -88,8 +119,15 @@ class TestPublishFrame:
         result = broker.publish_frame("cam1", "color", "preview", sample_frame)
 
         assert result is True
-        fake_client.xadd.assert_called_once()
-        (stream_name, message), kwargs = fake_client.xadd.call_args
+        new, legacy = fake_client.xadd.call_args_list
+        key, entry = new.args
+        assert key == "frames:cam1:preview"
+        assert entry["v"] == b"2" and entry["seq"] == b"0" and entry["capture_source"] == b"broker"
+        assert "is_fallback" not in entry  # the new streams carry no placeholders
+        record = fake_client.hset.call_args.args
+        assert record[:2] == ("cameras", "cam1")
+        assert fake_client.set.call_args.args[0] == "camera:cam1:alive"
+        (stream_name, message), kwargs = legacy.args, legacy.kwargs
         assert stream_name == broker.stream_name
         assert message["camera_id"] == b"cam1"
         assert message["cam_type"] == b"color"
@@ -138,7 +176,7 @@ class TestPublishFrame:
         assert result is False
         fake_client.xadd.assert_not_called()
 
-    def test_redis_error_triggers_reconnect_and_retries_publish(
+    def test_redis_error_drops_the_frame_reconnects_and_the_next_frame_goes_through(
         self,
         broker_mod: Any,
         make_broker: Any,
@@ -146,21 +184,20 @@ class TestPublishFrame:
         sample_frame: np.ndarray,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """A failed write is dropped and counted, not retried: the next frame is newer anyway."""
         monkeypatch.setattr(broker_mod.time, "sleep", lambda *_: None)
         broker = make_broker()
-
         reconnected_client = _FakeRedisClient()
         fake_client.xadd.side_effect = broker_mod.redis.ConnectionError("boom")
-        monkeypatch.setattr(
-            broker,
-            "_reconnect_redis",
-            lambda: (setattr(broker, "redis_client", reconnected_client), True)[-1],
-        )
+        monkeypatch.setattr(broker_mod.CameraBroker, "_create_redis_client", lambda self: reconnected_client)
 
-        result = broker.publish_frame("cam1", "color", "preview", sample_frame)
+        assert broker.publish_frame("cam1", "color", "preview", sample_frame) is False
+        assert broker.frame_writer.drops("cam1")["redis"] == 1
+        assert broker.redis_client is reconnected_client
+        assert broker.frame_writer.redis_client is reconnected_client  # writer follows the reconnect
 
-        assert result is True
-        reconnected_client.xadd.assert_called_once()
+        assert broker.publish_frame("cam1", "color", "preview", sample_frame) is True
+        assert reconnected_client.xadd.call_args_list[0].args[1]["seq"] == b"1"  # the drop left a gap
 
     def test_redis_error_with_failed_reconnect_returns_false(
         self,
@@ -371,7 +408,10 @@ class TestRunLoop:
 
         broker.run()
 
-        fake_client.xadd.assert_called_once()
+        assert [c.args[0] for c in fake_client.xadd.call_args_list] == [
+            "frames:cam1:preview",
+            "camera_frames",
+        ]
         message = fake_client.xadd.call_args[0][1]
         assert message["is_fallback"] == b"0"
         cam_mgr.close_all.assert_called_once()  # run()'s finally calls stop()
@@ -399,10 +439,12 @@ class TestRunLoop:
 
         broker.run()
 
-        fake_client.xadd.assert_called_once()
+        fake_client.xadd.assert_called_once()  # the placeholder goes only to the old stream
+        assert fake_client.xadd.call_args[0][0] == "camera_frames"
         message = fake_client.xadd.call_args[0][1]
         assert message["is_fallback"] == b"1"
         assert "capture_timestamp" not in message  # a placeholder has no capture time
+        fake_client.set.assert_not_called()  # and never refreshes the heartbeat
 
     def test_publishes_the_device_capture_timestamp(
         self, make_broker: Any, fake_client: _FakeRedisClient, sample_frame: np.ndarray
@@ -422,8 +464,9 @@ class TestRunLoop:
 
         broker.run()
 
-        message = fake_client.xadd.call_args[0][1]
-        assert message["capture_timestamp"] == ts.encode()
+        new, legacy = (c.args[1] for c in fake_client.xadd.call_args_list)
+        assert new["capture_timestamp"] == ts.encode() and new["capture_source"] == b"device"
+        assert legacy["capture_timestamp"] == ts.encode()
 
     def test_ticks_are_paced_start_to_start(
         self,
@@ -477,7 +520,9 @@ class TestRunLoop:
 
         polled = [c.args[2] for c in cam_mgr.get_frame_with_metadata.call_args_list]
         assert polled == ["preview"]
-        fake_client.xadd.assert_called_once()
+        assert len(_legacy(fake_client)) == 1
+        record = fake_client.hset.call_args.args[2]
+        assert b'"outputs": ["preview"]' in record  # still is not listed as a published output
 
 
 class TestRunLoopNonBlocking:
@@ -532,7 +577,7 @@ class TestRunLoopNonBlocking:
         assert mgr.blocked_s == 0.0, "the loop issued a blocking read against a stalled camera"
         assert all(c[2] == 0 for c in mgr.calls), "every read must be a non-blocking poll"
         by_cam = {"good": 0, "bad": 0}
-        for call in fake_client.xadd.call_args_list:
+        for call in _legacy(fake_client):
             by_cam[call[0][1]["camera_id"].decode()] += 1
         assert by_cam["good"] == 5  # one real frame per tick, none lost to the stalled camera
 
@@ -570,7 +615,7 @@ class TestRunLoopNonBlocking:
 
         self._run_script(broker, sample_frame, [True, False, False], cfg)
 
-        flags = [c[0][1]["is_fallback"] for c in fake_client.xadd.call_args_list]
+        flags = [c[0][1]["is_fallback"] for c in _legacy(fake_client)]
         assert flags == [b"0"]  # the two quick misses published nothing, in particular no placeholder
 
     def test_miss_beyond_grace_publishes_fallback(
@@ -591,7 +636,7 @@ class TestRunLoopNonBlocking:
 
         self._run_script(broker, sample_frame, [True, False, False], cfg, hook=_age_last_frame)
 
-        flags = [c[0][1]["is_fallback"] for c in fake_client.xadd.call_args_list]
+        flags = [c[0][1]["is_fallback"] for c in _legacy(fake_client)]
         assert flags == [b"0", b"1"]
 
     def test_miss_grace_is_four_frame_periods(self, broker_mod: Any) -> None:
@@ -900,4 +945,4 @@ class TestRedisDownAtStartup:
 
         assert down_broker.publish_frame("cam1", "color", "preview", sample_frame) is True
         assert down_broker._redis_connected is True
-        fake_client.xadd.assert_called_once()
+        assert len(_legacy(fake_client)) == 1

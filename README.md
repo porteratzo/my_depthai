@@ -407,12 +407,15 @@ pre-commit       # Git hooks
 
 my_depthai is a standalone library; a typical deployment looks like this:
 
-1. **Frame Source**: camera_broker publishes frames to Redis stream `camera_frames`
+1. **Frame Source**: camera_broker publishes each camera output to its own Redis stream
+   `frames:<camera>:<output>` (plus the old shared `camera_frames` stream while `redis.frames.legacy_stream` is on)
 2. **Consumers**: any service that reads the stream (e.g. an inspection or recording service)
 3. **Health Monitoring**: Tracks camera status and auto-reconnects
 4. **Configuration**: Centralized JSON-based camera configuration
 
-**Frame message contract.** The `camera_frames` entries the broker publishes are defined, and versioned
+**Frame message contract.** The per-camera streams, registry and heartbeat are specified in tep-shared's
+`docs/CAMERA_STREAM_SPEC.md` (wire format 2) and written through `shared.core.frame_stream`. The old
+`camera_frames` entries are defined, and versioned
 (`WIRE_FORMAT_VERSION`), in `shared.core.camera_stream` (the `tep-shared` package): the field table, the
 rules for compatible changes (a new field is compatible; removing, renaming or retyping one is not and
 bumps the version), and a changelog. A project that reads or reproduces these messages should depend on
