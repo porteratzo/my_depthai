@@ -234,12 +234,14 @@ You build the pipeline in Python, push it to the device, and then read output qu
 
 If both the camera broker and the detector ran in the same Python process, you'd use `queue.Queue`. Because they're separate processes (and could be on separate machines), you use Redis Streams instead:
 
-- **Publisher** ([`camera_broker.py`](mydepthai/broker/camera_broker.py)): `redis.xadd(stream, message)`
-- **Consumer** (`shared.camera_service` in `tep-shared`): `redis.xrevrange(stream, count=20)` — newest frames first, no consumer group (a consumer that needs to scale out can use a real consumer group instead)
+- **Publisher** ([`camera_broker.py`](mydepthai/broker/camera_broker.py)): one stream per camera output, `frames:<camera>:<output>`, written through `shared.core.frame_stream.FrameStreamWriter` (tep-shared). Each frame is one pipeline: `XADD ... MAXLEN ~ N` (N = buffer seconds x fps, 5 s by default), the camera's registry record in the `cameras` hash, and its heartbeat key `camera:<camera>:alive` with a TTL of three frame intervals (at least 2 s).
+- **Consumer** (`shared.camera_service.CameraServiceClient` in `tep-shared`): `latest()` reads `XREVRANGE key + - COUNT 1` on the camera's own stream, so a 1 fps camera's newest frame can never be pushed out by a 30 fps neighbour. `near()` finds the frame closest to a capture time; `cameras()` lists cameras with a `live` flag from the heartbeat.
 
-The stream is durable — messages persist until trimmed by `maxlen`. Multiple consumers can read the same stream independently (unlike a queue where each message is consumed once). A consumer that only wants the latest frame takes the newest matching one, so it never works through a backlog.
+The contract (keys, fields, failure behavior) is tep-shared `docs/CAMERA_STREAM_SPEC.md` (wire format 2). Real-time readers never use consumer groups; a history service may add its own.
 
-**Fallback semantics.** While a camera is offline the broker keeps publishing a "CAMERA OFFLINE" placeholder with `is_fallback=1` so the live view shows which camera is down. The wire format lives in one place, `shared.core.camera_stream` (in `tep-shared`) (`encode_frame_message` / `decode_frame_message` / `is_inspectable_frame`); the broker encodes with it and every consumer decodes with it, so a consumer cannot forget to skip placeholders. Only the live `/video_feed` asks for them (`include_fallback=True`).
+**Publisher thread.** The capture loop doesn't write to Redis itself: it puts each frame in a per-output queue of 2 (`publish_queue_size`) that a publisher thread drains in round robin. A full queue drops its oldest frame, so a slow Redis never stalls capture, and the newest frame always wins. Every drop is counted per camera (`queue`, `redis`, `oversize`) in the registry record and in `/api/cameras/status`. A failed write is dropped, not retried; the next frame is newer anyway.
+
+**Down cameras and placeholders.** The new streams carry only real frames: a camera that stops delivering simply stops refreshing its heartbeat, which expires, and readers see it as down. During the transition (`redis.frames.legacy_stream: true`) every real frame is also written to the old shared `camera_frames` stream, and the "CAMERA OFFLINE" placeholder (`is_fallback=1`) goes only there, so old readers behave exactly as before. That old format is `encode_frame_message` / `decode_frame_message` in `shared.core.camera_stream`.
 
 **Camera recovery.** Cameras reconnect forever with a capped per-camera backoff. `POST /api/cameras/{id}/revive` (the "Revive" button on the status page) skips the wait and reconnects immediately; `state` on `/api/cameras/status` is `online` / `stale` / `connecting` / `offline`.
 

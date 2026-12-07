@@ -7,8 +7,11 @@ constructor, two YAML files and two shell scripts. Precedence is now explicit:
 
 Lives in the package so a plain import works from any cwd.
 
-Keys read: `redis.*` (host, port, db, password, socket timeouts), `redis.streams.camera_frames.*`
-(name, maxlen) and `services.camera_broker.*` (fps, jpeg_quality, host, port, token).
+Keys read: `redis.*` (host, port, db, password, socket timeouts), `redis.frames.*` (the per-camera
+streams: prefix, buffer_seconds, max_frame_bytes, legacy_stream, per-camera overrides; see tep-shared
+docs/CAMERA_STREAM_SPEC.md), `redis.streams.camera_frames.*` (the old shared stream's name and maxlen,
+written while `legacy_stream` is on) and `services.camera_broker.*` (fps, jpeg_quality, host, port, token,
+publish_queue_size).
 """
 
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -37,12 +40,19 @@ class BrokerSettings:
     web_host: str = "127.0.0.1"  # loopback by default; a LAN bind is an explicit config choice
     web_port: int = 5002
     web_token: Optional[str] = field(default=None, repr=False)  # unset -> generated at startup
+    frames_prefix: str = ""
+    buffer_seconds: float = 5.0
+    camera_buffer_seconds: Dict[str, float] = field(default_factory=dict)
+    max_frame_bytes: int = 8 * 1024 * 1024
+    legacy_stream: bool = True
+    publish_queue_size: int = 2
 
     @classmethod
     def from_config(cls, loader: ConfigLoader) -> "BrokerSettings":
         """Build settings from the process's single ``ConfigLoader``."""
         redis_cfg = loader.get_redis_config()
         stream_cfg = loader.get_redis_stream_config("camera_frames")
+        frames_cfg = loader.get_frame_stream_config()
         return cls(
             redis_host=redis_cfg["host"],
             redis_port=redis_cfg["port"],
@@ -58,6 +68,14 @@ class BrokerSettings:
             web_port=int(loader.get("services.camera_broker.port", cls.web_port)),
             # str(): YAML types an all-digit env value as int
             web_token=str(loader.get("services.camera_broker.token", "") or "") or None,
+            frames_prefix=frames_cfg["prefix"],
+            buffer_seconds=frames_cfg["buffer_seconds"],
+            camera_buffer_seconds=frames_cfg["camera_buffer_seconds"],
+            max_frame_bytes=frames_cfg["max_frame_bytes"],
+            legacy_stream=frames_cfg["legacy_stream"],
+            publish_queue_size=int(
+                loader.get("services.camera_broker.publish_queue_size", cls.publish_queue_size)
+            ),
         )
 
     def with_overrides(self, **overrides: Any) -> "BrokerSettings":

@@ -27,6 +27,41 @@ def test_from_config_reads_redis_stream_and_broker_keys(monkeypatch: pytest.Monk
     assert (s.web_host, s.web_port) == ("127.0.0.1", 15002)
     assert s.stream_name == "camera_frames"
     assert s.maxlen == 100  # redis.streams.camera_frames.maxlen
+    # redis.frames defaults (tep-shared docs/CAMERA_STREAM_SPEC.md section 11)
+    assert (s.frames_prefix, s.buffer_seconds, s.legacy_stream) == ("", 5.0, True)
+    assert s.camera_buffer_seconds == {} and s.publish_queue_size == 2
+
+
+def test_from_config_reads_frame_stream_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    loader = MagicMock(spec=ConfigLoader)
+    loader.get_redis_config.return_value = {
+        "host": "h",
+        "port": 1,
+        "db": 0,
+        "password": None,
+        "max_connections": 5,
+        "socket_timeout": 5,
+        "socket_connect_timeout": 5,
+    }
+    loader.get_redis_stream_config.return_value = {"name": "camera_frames", "maxlen": 100}
+    loader.get_frame_stream_config.return_value = {
+        "prefix": "lineA",
+        "buffer_seconds": 3.0,
+        "max_frame_bytes": 1000,
+        "legacy_stream": False,
+        "camera_buffer_seconds": {"cam1": 10.0},
+    }
+    loader.get.side_effect = lambda key, default=None: default
+
+    s = BrokerSettings.from_config(loader)
+
+    assert (s.frames_prefix, s.buffer_seconds, s.max_frame_bytes, s.legacy_stream) == (
+        "lineA",
+        3.0,
+        1000,
+        False,
+    )
+    assert s.camera_buffer_seconds == {"cam1": 10.0}
 
 
 def test_overrides_win_and_none_means_unset() -> None:

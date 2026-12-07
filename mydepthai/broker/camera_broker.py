@@ -2,7 +2,18 @@
 Redis-based camera frame publisher for OAK cameras.
 
 Wraps CameraManager to publish frames from multiple cameras to Redis Streams for
- consumption by downstream services.
+consumption by downstream services.
+
+Frames go to one stream per camera output (``frames:<camera>:<output>``, wire format 2,
+tep-shared ``docs/CAMERA_STREAM_SPEC.md``) through ``shared.frame_stream.FrameStreamWriter``,
+with a registry record and a heartbeat per camera. While ``legacy_stream`` is on, every real
+frame is also written to the old shared ``camera_frames`` stream, and the "CAMERA OFFLINE"
+placeholder goes only there (the new streams never carry placeholders: a down camera is one
+whose heartbeat expired).
+
+The capture loop hands frames to a publisher thread through a small per-output queue that
+drops the oldest frame when full, so a slow Redis never stalls capture or another camera, and
+every dropped frame is counted in the camera's registry record.
 """
 
 # ── Standard library ─────────────────────────────────────────────────────────
@@ -14,10 +25,12 @@ import logging
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
-from shared.core.camera_stream import encode_frame_message
+from shared.core.camera_stream import DEFAULT_BUFFER_SECONDS, DEFAULT_MAX_FRAME_BYTES, encode_frame_message
 from shared.core.config_loader import ConfigLoader
+from shared.core.frame_stream import FrameStreamWriter
 from shared.core.log_setup import setup_logging
 from shared.core.reconnect import ReconnectBackoff
 
@@ -45,6 +58,9 @@ from mydepthai.fallback_frames import create_camera_error_frame  # noqa: E402
 
 # Per-output fps used by CameraModule.build() when the config gives none.
 _DEFAULT_OUTPUT_FPS = {"fullvideo": 2}
+
+# A frame waiting for the publisher thread: cam_type, output, "fallback" or "", image, capture time.
+_Pending = Tuple[str, str, str, np.ndarray, Optional[str]]
 
 
 class CameraBroker:
@@ -74,6 +90,13 @@ class CameraBroker:
         redis_max_retries: int = 5,
         redis_socket_connect_timeout: float = 5.0,
         redis_socket_timeout: float = 5.0,
+        frames_prefix: str = "",
+        buffer_seconds: float = DEFAULT_BUFFER_SECONDS,
+        camera_buffer_seconds: Optional[Mapping[str, float]] = None,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        legacy_stream: bool = True,
+        publish_queue_size: int = 2,
+        publish_thread: bool = True,
     ):
         """
         Initialize camera broker with CameraManager.
@@ -96,6 +119,14 @@ class CameraBroker:
             redis_max_retries: Caps reconnect backoff at 2**(n-1) s (default 5 → 16 s); never gives up
             redis_socket_connect_timeout: Redis connect timeout in seconds (default: 5.0)
             redis_socket_timeout: Redis socket read/write timeout in seconds (default: 5.0)
+            frames_prefix: key prefix of the per-camera streams (``redis.frames.prefix``), empty by default
+            buffer_seconds: seconds of frames each camera output's stream keeps (default 5)
+            camera_buffer_seconds: per-camera overrides of ``buffer_seconds``
+            max_frame_bytes: larger JPEGs are dropped and counted (``oversize``)
+            legacy_stream: also write the old shared ``stream_name`` stream (transition only)
+            publish_queue_size: frames per camera output waiting for the publisher thread; when full,
+                the oldest is dropped and counted (``queue``)
+            publish_thread: publish from a separate thread (default); ``False`` publishes inline
         """
         self.stream_name = stream_name
         self.maxlen = maxlen
@@ -163,6 +194,23 @@ class CameraBroker:
         self._last_jpeg: Dict[Tuple[str, str], bytes] = {}
         self._last_real_frame: Dict[Tuple[str, str], float] = {}
 
+        self.legacy_stream = legacy_stream
+        self.frame_writer = FrameStreamWriter(
+            self.redis_client,
+            prefix=frames_prefix,
+            buffer_seconds=buffer_seconds,
+            camera_buffer_seconds=camera_buffer_seconds,
+            max_frame_bytes=max_frame_bytes,
+            legacy_stream=stream_name if legacy_stream else None,
+            legacy_maxlen=maxlen if maxlen and maxlen > 0 else 0,
+        )
+        self.publish_queue_size = max(1, int(publish_queue_size))
+        self.publish_thread = publish_thread
+        self._pending: Dict[Tuple[str, str], Deque[_Pending]] = {}
+        self._pending_cond = threading.Condition()
+        self._publisher: Optional[threading.Thread] = None
+        self._publisher_stop = False
+
     def _create_redis_client(self) -> "redis.Redis":
         """Create a new Redis client using stored connection parameters."""
         return redis.Redis(
@@ -215,6 +263,7 @@ class CameraBroker:
         self._redis_failures = 0
         self._redis_backoff.reset()
         self._redis_connected = True
+        self.frame_writer.redis_client = self.redis_client
         logger.info("Redis reconnected successfully")
         return True
 
@@ -240,6 +289,9 @@ class CameraBroker:
                         "redis_connected": self._redis_connected,
                         "state": state,
                         "last_frame_age_s": round(now - last_t, 1) if last_t else None,
+                        # Frames that never reached Redis: queue (publisher behind), redis (write
+                        # refused or failed), oversize (over max_frame_bytes).
+                        "drops": self.frame_writer.drops(cam_id),
                     }
                 )
         return result
@@ -344,6 +396,9 @@ class CameraBroker:
                 self._roll_back_reload(new_manager, previous_config)
                 raise
             cameras = list(self.camera_manager.config.keys())
+            for gone in sorted(set(previous_config or {}) - set(cameras)):
+                outputs = (previous_config or {}).get(gone, {}).get("outputs") or []
+                self._forget_camera(gone, outputs)
             logger.info("Hot-reload complete — cameras: %s", cameras)
             return {"status": "ok", "action": "reloaded", "cameras": cameras}
         except Exception as e:
@@ -467,6 +522,34 @@ class CameraBroker:
             pass
         return default
 
+    def _output_fps(self, camera_id: str, output_type: str) -> float:
+        """Frames per second this broker publishes for one output: its configured fps, capped at ``fps``."""
+        cam_config = self.camera_manager.config.get(camera_id, {}) if self.camera_manager is not None else {}
+        outputs = cam_config.get("outputs") or []
+        fpss = cam_config.get("fpss") or []
+        fps: Optional[float] = None
+        if output_type in outputs:
+            idx = outputs.index(output_type)
+            if idx < len(fpss) and fpss[idx]:
+                fps = float(fpss[idx])
+        if fps is None:
+            fps = float(_DEFAULT_OUTPUT_FPS.get(output_type, self.fps))
+        return max(0.1, min(fps, float(self.fps)))
+
+    def _published_outputs(self, camera_id: str, output_type: str) -> List[str]:
+        """The outputs a camera publishes (``still`` is never polled), for its registry record."""
+        cam_config = self.camera_manager.config.get(camera_id, {}) if self.camera_manager is not None else {}
+        outputs = [o for o in (cam_config.get("outputs") or [output_type]) if o != "still"]
+        return outputs or [output_type]
+
+    def _forget_camera(self, camera_id: str, outputs: List[str]) -> None:
+        """A camera left the config: drop its queued frames and its streams, registry record and heartbeat."""
+        with self._pending_cond:
+            for key in [k for k in self._pending if k[0] == camera_id]:
+                del self._pending[key]
+        self.frame_writer.remove_camera(camera_id, [o for o in outputs if o != "still"])
+        logger.info("Camera '%s' removed from the frame streams", camera_id)
+
     def publish_frame(
         self,
         camera_id: str,
@@ -477,7 +560,11 @@ class CameraBroker:
         capture_timestamp: Optional[str] = None,
     ) -> bool:
         """
-        Publish a single frame to Redis.
+        Encode one frame and publish it to Redis.
+
+        A real frame goes to its camera output's stream (wire format 2) and, while
+        ``legacy_stream`` is on, to the old shared stream too. A fallback placeholder goes only
+        to the old stream, and only while ``legacy_stream`` is on.
 
         Args:
             camera_id: Identifier of the camera that captured this frame.
@@ -486,79 +573,189 @@ class CameraBroker:
             frame: Frame as numpy array (BGR format from OpenCV).
             is_fallback: ``True`` when the frame was generated by
                 :func:`mydepthai.fallback_frames.create_camera_error_frame`
-                rather than captured from a real camera.  Consumers such as
-                the model-detector must skip fallback frames.
-            capture_timestamp: Device capture time (UTC ISO-8601) from the frame metadata,
-                published as the optional ``capture_timestamp`` field; ``None`` omits it.
+                rather than captured from a real camera.
+            capture_timestamp: Device capture time (UTC ISO-8601) from the frame metadata;
+                ``None`` makes the writer use the broker's time, marked ``capture_source=broker``.
 
         Returns:
-            True if published successfully.
+            True if Redis accepted the frame. A failed write is dropped, not retried: the next
+            frame is newer and is what readers want.
         """
         try:
-            # Encode frame as JPEG
             encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
             success, buffer = cv2.imencode(".jpg", frame, encode_param)
-
             if not success:
                 logger.error("Failed to encode frame as JPEG for camera '%s'", camera_id)
                 return False
-
-            # Prepare message
             frame_bytes = buffer.tobytes()
             # Cache for the camera-controls UI's "fetch latest frame to draw an ROI" flow.
             # Cached unconditionally (including fallback frames) — a placeholder is better
             # than a 404 if the camera is briefly offline.
             self._last_jpeg[(camera_id, output_type)] = frame_bytes
-            message: dict[FieldT, EncodableT] = dict(
-                encode_frame_message(
-                    camera_id=camera_id,
-                    cam_type=cam_type,
-                    output_type=output_type,
-                    frame=frame_bytes,
-                    # Grayscale frames are 2-D: report a single channel instead of IndexError-ing
-                    # (which the outer except would turn into a silently dropped frame).
-                    shape=(frame.shape[0], frame.shape[1], frame.shape[2] if frame.ndim == 3 else 1),
-                    is_fallback=is_fallback,
-                    capture_timestamp=capture_timestamp,
-                )
-            )
+            # Grayscale frames are 2-D: report a single channel.
+            shape = (frame.shape[0], frame.shape[1], frame.shape[2] if frame.ndim == 3 else 1)
 
             # Redis is known-down and we're inside the backoff window: don't spend a socket
             # timeout per frame on a dead connection.
             if not self._redis_connected and not self._redis_backoff.ready():
                 return False
 
-            # Publish to Redis Stream with automatic trimming
-            try:
-                stream_id = self.redis_client.xadd(
-                    self.stream_name, message, maxlen=self._xadd_maxlen(), approximate=True
-                )
-            except redis.RedisError as redis_err:
-                logger.warning(
-                    "Redis publish failed for camera '%s': %s — attempting reconnect",
-                    camera_id,
-                    redis_err,
-                )
-                if self._reconnect_redis():
-                    stream_id = self.redis_client.xadd(
-                        self.stream_name, message, maxlen=self._xadd_maxlen(), approximate=True
-                    )
-                else:
-                    return False
+            if is_fallback:
+                return self._publish_legacy_placeholder(camera_id, cam_type, output_type, frame_bytes, shape)
 
-            if not self._redis_connected:
-                # An initial-ping failure leaves the flag False; the first successful publish proves
-                # Redis is back, so health must stop reporting it as unavailable.
-                self._redis_connected = True
-                self._redis_failures = 0
-                self._redis_backoff.reset()
-                logger.info("Redis publishing resumed")
-            logger.debug("Published frame %s from camera '%s' to %s", stream_id, camera_id, self.stream_name)
+            redis_drops = self.frame_writer.drops(camera_id)["redis"]
+            published = self.frame_writer.publish(
+                camera_id=camera_id,
+                cam_type=cam_type,
+                output_type=output_type,
+                frame=frame_bytes,
+                shape=shape,
+                fps=self._output_fps(camera_id, output_type),
+                outputs=self._published_outputs(camera_id, output_type),
+                capture_timestamp=capture_timestamp,
+            )
+            if not published:
+                if self.frame_writer.drops(camera_id)["redis"] > redis_drops:
+                    self._redis_connected = False
+                    logger.warning("Redis publish failed for camera '%s' — attempting reconnect", camera_id)
+                    self._reconnect_redis()
+                return False
+            self._mark_redis_up()
+            logger.debug("Published frame from camera '%s' %s", camera_id, output_type)
             return True
 
         except Exception as e:
             logger.error("Failed to publish frame from camera '%s': %s", camera_id, e)
             return False
+
+    def _publish_legacy_placeholder(
+        self, camera_id: str, cam_type: str, output_type: str, frame_bytes: bytes, shape: Tuple[int, int, int]
+    ) -> bool:
+        """The "CAMERA OFFLINE" frame, for old-stream readers only (the new streams carry none, Q-S1 A)."""
+        if not self.legacy_stream:
+            return False
+        message: dict[FieldT, EncodableT] = dict(
+            encode_frame_message(
+                camera_id=camera_id,
+                cam_type=cam_type,
+                output_type=output_type,
+                frame=frame_bytes,
+                shape=shape,
+                is_fallback=True,
+            )
+        )
+        try:
+            self.redis_client.xadd(self.stream_name, message, maxlen=self._xadd_maxlen(), approximate=True)
+        except redis.RedisError as redis_err:
+            logger.warning(
+                "Redis publish failed for camera '%s': %s — attempting reconnect", camera_id, redis_err
+            )
+            self._redis_connected = False
+            self._reconnect_redis()
+            return False
+        self._mark_redis_up()
+        return True
+
+    def _mark_redis_up(self) -> None:
+        if not self._redis_connected:
+            # An initial-ping failure leaves the flag False; the first successful publish proves
+            # Redis is back, so health must stop reporting it as unavailable.
+            self._redis_connected = True
+            self._redis_failures = 0
+            self._redis_backoff.reset()
+            logger.info("Redis publishing resumed")
+
+    # -- publisher thread --------------------------------------------------------------------------------
+
+    def _submit(
+        self,
+        camera_id: str,
+        cam_type: str,
+        output_type: str,
+        frame: np.ndarray,
+        is_fallback: bool,
+        capture_timestamp: Optional[str],
+    ) -> bool:
+        """Hand a frame to the publisher thread (or publish it inline when there is none).
+
+        Returns ``True`` when the frame was queued (or published). A full queue drops its
+        oldest frame, which is counted as a ``queue`` drop of that camera.
+        """
+        if self._publisher is None:
+            return self.publish_frame(
+                camera_id,
+                cam_type,
+                output_type,
+                frame,
+                is_fallback=is_fallback,
+                capture_timestamp=capture_timestamp,
+            )
+        key = (camera_id, output_type)
+        with self._pending_cond:
+            pending = self._pending.setdefault(key, deque())
+            if len(pending) >= self.publish_queue_size:
+                dropped = pending.popleft()
+                if dropped[2] != "fallback":
+                    self.frame_writer.count_queue_drop(camera_id, output_type)
+            pending.append(
+                (cam_type, output_type, "fallback" if is_fallback else "", frame, capture_timestamp)
+            )
+            self._pending_cond.notify()
+        return True
+
+    def _take_pending(self) -> Optional[Tuple[str, _Pending]]:
+        """The next queued frame, taking outputs in turn; ``None`` once stopping and nothing is left.
+
+        Round robin: the output served moves to the back, so a fast camera can't starve the others.
+        """
+        with self._pending_cond:
+            while True:
+                for key, pending in self._pending.items():
+                    if pending:
+                        item = pending.popleft()
+                        del self._pending[key]
+                        self._pending[key] = pending
+                        return key[0], item
+                if self._publisher_stop:
+                    return None
+                self._pending_cond.wait(timeout=0.5)
+
+    def _publisher_loop(self) -> None:
+        while True:
+            item = self._take_pending()
+            if item is None:
+                return
+            camera_id, (cam_type, output_type, flag, frame, capture_ts) = item
+            try:
+                self.publish_frame(
+                    camera_id,
+                    cam_type,
+                    output_type,
+                    frame,
+                    is_fallback=flag == "fallback",
+                    capture_timestamp=capture_ts,
+                )
+            except Exception as e:  # noqa: BLE001 - the publisher must outlive any one frame
+                logger.error("Publisher thread: frame from camera '%s' failed: %s", camera_id, e)
+
+    def _start_publisher(self) -> None:
+        if not self.publish_thread or self._publisher is not None:
+            return
+        self._publisher_stop = False
+        self._publisher = threading.Thread(target=self._publisher_loop, name="frame-publisher", daemon=True)
+        self._publisher.start()
+
+    def _stop_publisher(self, timeout: float = 5.0) -> None:
+        """Publish what is queued, then stop the publisher thread."""
+        if self._publisher is None:
+            return
+        with self._pending_cond:
+            self._publisher_stop = True
+            self._pending_cond.notify_all()
+        self._publisher.join(timeout=timeout)
+        if self._publisher.is_alive():
+            logger.warning("Publisher thread did not stop within %.1f s", timeout)
+        self._publisher = None
 
     def get_last_jpeg(self, cam_id: str, output_type: Optional[str] = None) -> Optional[bytes]:
         """
@@ -586,12 +783,13 @@ class CameraBroker:
         """
         Main loop: capture frames from all cameras and publish to Redis.
 
-        Iterates every configured camera output on each tick.  When a camera
-        returns ``None`` (offline, disconnected, or errored), a fallback frame
-        is generated via :func:`mydepthai.fallback_frames.create_camera_error_frame`
-        and published with ``is_fallback=True`` so consumers such as the
-        model-detector can filter it out while operators can still see which
-        cameras are down.
+        Iterates every configured camera output on each tick and hands each frame to the
+        publisher thread. When a camera returns ``None`` (offline, disconnected, or errored)
+        for longer than its grace window, a fallback frame is generated via
+        :func:`mydepthai.fallback_frames.create_camera_error_frame`; it is published only to
+        the old shared stream (while ``legacy_stream`` is on), where old readers skip it for
+        inspection and show it in live view. The new per-camera streams get nothing, so the
+        camera's heartbeat expires and readers see it as down.
 
         Runs until interrupted (Ctrl+C) or stopped via :meth:`stop`.
         """
@@ -605,6 +803,7 @@ class CameraBroker:
         logger.info("Starting frame capture at %d FPS", self.fps)
         logger.info("Publishing to Redis stream: %s", self.stream_name)
         logger.info("Monitoring %d configured cameras", len(self.camera_manager.config))
+        self._start_publisher()
 
         try:
             while self.running:
@@ -660,13 +859,13 @@ class CameraBroker:
                             )
                             logger.debug("Publishing fallback frame for camera '%s' %s", cam_id, output_type)
 
-                        if frame is not None and self.publish_frame(
+                        if frame is not None and self._submit(
                             cam_id,
                             cam_type,
                             output_type,
                             frame,
-                            is_fallback=is_fallback,
-                            capture_timestamp=None if is_fallback else capture_ts,
+                            is_fallback,
+                            None if is_fallback else capture_ts,
                         ):
                             count = frame_counts.get(cam_id, 0) + 1
                             frame_counts[cam_id] = count
@@ -685,6 +884,7 @@ class CameraBroker:
         """Stop all cameras and close connections."""
         logger.info("Stopping camera broker...")
         self.running = False
+        self._stop_publisher()
 
         if self.camera_manager is not None:
             try:

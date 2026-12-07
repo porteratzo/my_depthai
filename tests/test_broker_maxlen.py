@@ -11,6 +11,28 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
+
+def _forward_pipeline(client: Any) -> Any:
+    """Make ``client.pipeline()`` replay its queued commands on ``client`` itself.
+
+    The broker writes each frame with one pipeline (new per-camera stream, registry, heartbeat,
+    legacy stream); replaying keeps asserts on ``client.xadd`` meaningful.
+    """
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.calls: list = []
+
+        def __getattr__(self, name: str) -> Any:
+            return lambda *a, **k: self.calls.append((name, a, k))
+
+        def execute(self) -> list:
+            return [getattr(client, n)(*a, **k) for n, a, k in self.calls]
+
+    client.pipeline = lambda transaction=True: _Pipe()
+    return client
+
+
 _BROKER_PATH = Path(__file__).parent.parent / "mydepthai" / "broker" / "camera_broker.py"
 
 
@@ -31,7 +53,7 @@ def broker_mod() -> Any:
 def test_xadd_maxlen_zero_means_untrimmed(
     broker_mod: Any, monkeypatch: pytest.MonkeyPatch, configured: int, expected: Any
 ) -> None:
-    client = MagicMock()
+    client = _forward_pipeline(MagicMock())
     client.xadd.return_value = b"1-0"
     monkeypatch.setattr(broker_mod.CameraBroker, "_create_redis_client", lambda self: client)
     broker = broker_mod.CameraBroker(maxlen=configured, fps=10, jpeg_quality=85)
