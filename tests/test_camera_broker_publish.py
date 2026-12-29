@@ -563,7 +563,9 @@ class TestRunLoopNonBlocking:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(broker_mod, "create_camera_error_frame", lambda *a, **k: sample_frame)
-        broker = make_broker(fps=1000)
+        # Room for every tick: at 1000 FPS the publisher thread can fall behind, and the default queue then
+        # drops the older frame by design, which is not what this test is about.
+        broker = make_broker(fps=1000, publish_queue_size=5)
         cfg = {
             "good": {"camera_type": "color", "outputs": ["preview"]},
             "bad": {"camera_type": "color", "outputs": ["preview"]},
