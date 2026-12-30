@@ -12,7 +12,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     # Not on PyPI: pinned to a release tag of the public repository.
-    "tep-shared @ git+https://github.com/porteratzo/tep-shared.git@v0.4.0",
+    "tep-shared @ git+https://github.com/porteratzo/tep-shared.git@d2c54a353926fec9a0dc3bb56265489795cfdf45",
     "numpy>=1.24.0",
     "opencv-python>=4.8.0",
     "depthai>=3,<4",
