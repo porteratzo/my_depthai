@@ -908,6 +908,7 @@ def main() -> None:
     config_loader = ConfigLoader()  # the process's single loader; handed to the web UI too
     settings = BrokerSettings.from_config(config_loader)
     args = build_parser(settings).parse_args()
+    config_loader.log_settings()
     settings = settings.with_overrides(
         **{f.name: getattr(args, f.name, None) for f in dataclasses.fields(BrokerSettings)}
     )
